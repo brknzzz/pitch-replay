@@ -1,0 +1,23 @@
+[project]
+name = "pitch-replay"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "BukanRado", email = "pevan0261@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "jupyter>=1.1.1",
+    "kloppy>=3.19.1",
+    "matplotlib>=3.11.2",
+    "pandas>=3.1.2",
+    "pillow>=13.0.0",
+]
+
+[project.scripts]
+pitch-replay = "pitch_replay:main"
+
+[build-system]
+requires = ["uv_build>=0.13.17,<0.14.0"]
+build-backend = "uv_build"
