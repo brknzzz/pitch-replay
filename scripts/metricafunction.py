@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import os
 from matplotlib.animation import FuncAnimation, PillowWriter
+from scipy.signal import savgol_filter
 
 
 def plot_pitch(field_dimen=(106.0, 68.0), field_color='green', linewidth=2, markersize=20):
@@ -219,6 +220,143 @@ def save_match_clip(df, fpath=".", fname="clip_test", fps=25, figax=None, team_c
     os.makedirs(fpath, exist_ok=True)
     output_path = os.path.join(fpath, f"{fname}.gif")
     print(f"generating GIF to {output_path}...")
+    anim.save(output_path, writer=PillowWriter(fps=fps), dpi=dpi)
+    plt.close(fig)
+    print("done")
+
+
+def fill_vector_speed(df, home_list, away_list, length=106, width=68, frame=25):
+    df = df.copy()
+    dt = 1 / frame
+    new_cols = {}
+
+    for k in (home_list + away_list):
+        vx = (df[f"{k}_x"] * length).diff() / dt
+        vy = (df[f"{k}_y"] * -width).diff() / dt
+        s = np.sqrt(vx**2 + vy**2)
+
+        new_cols[f"{k}_vx"] = vx
+        new_cols[f"{k}_vy"] = vy
+        new_cols[f"{k}_s"] = s
+
+    return pd.concat([df, pd.DataFrame(new_cols, index=df.index)], axis=1)
+
+
+def filter_top_speed(df, players_list, count=5, fps=25, min_speed=7, max_speed=12, min_duration=1, window_length=7, polyorder=1):
+    min_frames = int(min_duration * fps)
+    all_sprints = []
+
+    for player in players_list:
+        col = f"{player}_s"
+        if col not in df.columns:
+            continue
+
+        # 1. Delete speed beyond max speed
+        clean_s = df[col].mask(df[col] >= max_speed, np.nan)
+
+        # 2. Smooth each block with savgol_filter
+        valid = clean_s.notna()
+        valid_group = (valid != valid.shift()).cumsum()
+        smooth_s = pd.Series(np.nan, index=df.index)
+
+        for _, block in clean_s[valid].groupby(valid_group[valid]):
+            if len(block) >= window_length:
+                smooth_s.loc[block.index] = savgol_filter(
+                    block, window_length=window_length, polyorder=polyorder
+                )
+
+        # 3. Detect speed sequence
+        is_sprint = (smooth_s > min_speed) & (smooth_s < max_speed)
+        sprint_group = (is_sprint != is_sprint.shift()).cumsum()
+
+        player_sprints = []
+        for _, seq in smooth_s[is_sprint].groupby(sprint_group[is_sprint]):
+            if len(seq) >= min_frames:
+                avg_ms = seq.mean()
+                top_ms = seq.max()
+                player_sprints.append({
+                    "player": player,
+                    "frame_start": seq.index[0],
+                    "frame_stop": seq.index[-1],
+                    "duration_s": round(len(seq) / fps, 2),
+                    "avg_speed_ms": round(avg_ms, 2),
+                    "top_speed_ms": round(top_ms, 2),
+                    "avg_speed_kmh": round(avg_ms * 3.6, 2),
+                    "top_speed_kmh": round(top_ms * 3.6, 2),
+                })
+
+        # 4. Take top count speed
+        if player_sprints:
+            df_player = (
+                pd.DataFrame(player_sprints)
+                .sort_values("top_speed_ms", ascending=False)
+                .head(count)
+            )
+            all_sprints.append(df_player)
+
+    if not all_sprints:
+        return pd.DataFrame(columns=[
+            "player", "frame_start", "frame_stop", "duration_s",
+            "avg_speed_ms", "top_speed_ms", "avg_speed_kmh", "top_speed_kmh",
+        ])
+
+    return pd.concat(all_sprints, ignore_index=True)
+
+
+def save_player_track(df, start_frame, end_frame, player, annotate=False, fpath=".", fname=None, fps=25, field_dimen=(106.0, 68.0), dpi=100,):
+    # gif animation with track
+    length, width = field_dimen
+    sub_df = df.iloc[start_frame:end_frame]
+
+    x_col, y_col = f"{player}_x", f"{player}_y"
+    if x_col not in sub_df.columns or y_col not in sub_df.columns:
+        raise ValueError(f"column {x_col} / {y_col} is not in the dataframe")
+
+    # convert 0..1 to meters
+    px = (pd.to_numeric(sub_df[x_col],
+          errors="coerce").to_numpy() - 0.5) * length
+    py = -(pd.to_numeric(sub_df[y_col],
+           errors="coerce").to_numpy() - 0.5) * width
+
+    # color (home=red, away=blue)
+    color = "r" if player.startswith("home_") else "b"
+    jersey_num = player.split("_")[1] if "_" in player else player
+
+    # draw field
+    fig, ax = plot_pitch(field_dimen=field_dimen)
+    fig.set_tight_layout(True)
+
+    # Objek kosong untuk di-update tiap frame
+    (trail_line,) = ax.plot([], [], color + "-", linewidth=2, alpha=0.6)
+    (player_dot,) = ax.plot([], [], color + "o", markersize=10, alpha=0.9)
+    label_text = ax.text(0, 0, "", fontsize=10, color=color, fontweight="bold")
+    title_text = ax.text(-8.0, width / 2.0 + 1.0, "", fontsize=13)
+
+    def update(i):
+        # Update garis jejak dari awal klip sampai frame ke-i
+        trail_line.set_data(px[: i + 1], py[: i + 1])
+
+        if np.isfinite(px[i]) and np.isfinite(py[i]):
+            player_dot.set_data([px[i]], [py[i]])
+            if annotate:
+                label_text.set_position((px[i] + 0.8, py[i] + 0.8))
+                label_text.set_text(jersey_num)
+        else:
+            player_dot.set_data([], [])
+            label_text.set_text("")
+
+        title_text.set_text(f"{player} | Frame {start_frame + i}")
+        return trail_line, player_dot, label_text, title_text
+
+    anim = FuncAnimation(fig, update, frames=len(
+        sub_df), interval=1000 / fps, blit=False)
+
+    os.makedirs(fpath, exist_ok=True)
+    if fname is None:
+        fname = f"track_{player}_{start_frame}_{end_frame}"
+    output_path = os.path.join(fpath, f"{fname}.gif")
+
+    print(f"Generating player track GIF to {output_path}...")
     anim.save(output_path, writer=PillowWriter(fps=fps), dpi=dpi)
     plt.close(fig)
     print("done")
