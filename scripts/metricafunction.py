@@ -303,50 +303,144 @@ def filter_top_speed(df, players_list, count=5, fps=25, min_speed=7, max_speed=1
     return pd.concat(all_sprints, ignore_index=True)
 
 
-def save_player_track(df, start_frame, end_frame, player, annotate=False, fpath=".", fname=None, fps=25, field_dimen=(106.0, 68.0), dpi=100,):
+def save_player_track(df, start_frame, end_frame, player, annotate=False, show_other_players=False, show_speed_mode=0, fpath=".", fname=None, fps=25, field_dimen=(106.0, 68.0), dpi=100,):
     # gif animation with track
     length, width = field_dimen
     sub_df = df.iloc[start_frame:end_frame]
 
-    x_col, y_col = f"{player}_x", f"{player}_y"
+    x_col, y_col, s_col = f"{player}_x", f"{player}_y", f"{player}_s"
     if x_col not in sub_df.columns or y_col not in sub_df.columns:
-        raise ValueError(f"column {x_col} / {y_col} is not in the dataframe")
+        raise ValueError(
+            f"Kolom {x_col} / {y_col} tidak ditemukan di DataFrame.")
 
-    # convert 0..1 to meters
+    # Konversi koordinat 0..1 ke meter untuk pemain target
     px = (pd.to_numeric(sub_df[x_col],
           errors="coerce").to_numpy() - 0.5) * length
     py = -(pd.to_numeric(sub_df[y_col],
            errors="coerce").to_numpy() - 0.5) * width
+    ps = (
+        pd.to_numeric(sub_df[s_col], errors="coerce").to_numpy()
+        if s_col in sub_df.columns
+        else None
+    )
 
-    # color (home=red, away=blue)
+    # Siapkan teks timeframe untuk tiap frame
+    has_ts = "timestamp" in sub_df.columns
+    has_period = "period_id" in sub_df.columns
+    timestamps = sub_df["timestamp"].to_numpy() if has_ts else None
+    periods = sub_df["period_id"].to_numpy() if has_period else None
+
+    def format_timeframe(i):
+        if has_ts and pd.notna(timestamps[i]):
+            val = timestamps[i]
+            if hasattr(val, "total_seconds"):
+                total_sec = val.total_seconds()
+            elif isinstance(val, np.timedelta64):
+                total_sec = pd.Timedelta(val).total_seconds()
+            else:
+                total_sec = float(val)
+        else:
+            total_sec = (start_frame + i) / fps
+        mins = int(total_sec // 60)
+        secs = total_sec % 60
+        time_str = f"{mins:02d}:{secs:05.2f}"
+        if has_period and pd.notna(periods[i]):
+            return f"Half {int(periods[i])} | {time_str}"
+        return time_str
+
+    # Siapkan koordinat pemain lain & bola (jika mode aktif)
+    if show_other_players:
+        oh_x_cols = [c for c in sub_df.columns if c.startswith(
+            "home_") and c.endswith("_x") and c != x_col]
+        oa_x_cols = [c for c in sub_df.columns if c.startswith(
+            "away_") and c.endswith("_x") and c != x_col]
+
+        oh_x = (sub_df[oh_x_cols].apply(pd.to_numeric, errors="coerce").to_numpy(
+        ) - 0.5) * length if oh_x_cols else None
+        oh_y = -(sub_df[[c[:-2] + "_y" for c in oh_x_cols]].apply(pd.to_numeric,
+                 errors="coerce").to_numpy() - 0.5) * width if oh_x_cols else None
+        oa_x = (sub_df[oa_x_cols].apply(pd.to_numeric, errors="coerce").to_numpy(
+        ) - 0.5) * length if oa_x_cols else None
+        oa_y = -(sub_df[[c[:-2] + "_y" for c in oa_x_cols]].apply(pd.to_numeric,
+                 errors="coerce").to_numpy() - 0.5) * width if oa_x_cols else None
+
+        has_ball = "ball_x" in sub_df.columns and "ball_y" in sub_df.columns
+        bx = (pd.to_numeric(sub_df["ball_x"], errors="coerce").to_numpy(
+        ) - 0.5) * length if has_ball else None
+        by = -(pd.to_numeric(sub_df["ball_y"],
+               errors="coerce").to_numpy() - 0.5) * width if has_ball else None
+
+    # Warna otomatis ikut tim (home=merah, away=biru)
     color = "r" if player.startswith("home_") else "b"
     jersey_num = player.split("_")[1] if "_" in player else player
 
-    # draw field
+    # Gambar lapangan sekali di awal
     fig, ax = plot_pitch(field_dimen=field_dimen)
     fig.set_tight_layout(True)
 
-    # Objek kosong untuk di-update tiap frame
-    (trail_line,) = ax.plot([], [], color + "-", linewidth=2, alpha=0.6)
-    (player_dot,) = ax.plot([], [], color + "o", markersize=10, alpha=0.9)
-    label_text = ax.text(0, 0, "", fontsize=10, color=color, fontweight="bold")
-    title_text = ax.text(-8.0, width / 2.0 + 1.0, "", fontsize=13)
+    # Objek pemain lain & bola (digambar lebih dulu biar di layer belakang)
+    if show_other_players:
+        (other_home_dots,) = ax.plot([], [], "ro", markersize=8, alpha=0.3)
+        (other_away_dots,) = ax.plot([], [], "bo", markersize=8, alpha=0.3)
+        (ball_dot,) = ax.plot([], [], "ko", markersize=6, alpha=0.8)
+
+    # Objek pemain target (di layer paling depan)
+    (trail_line,) = ax.plot([], [], color + "-", linewidth=2.2, alpha=0.75)
+    (player_dot,) = ax.plot([], [], color + "o", markersize=11,
+                            markeredgecolor="white", markeredgewidth=1.5)
+    label_text = ax.text(
+        0, 0, "",
+        fontsize=8.5,
+        color="black",
+        fontweight="bold",
+        ha="center",
+        va="bottom",
+        visible=False,
+        bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=color, alpha=0.85),
+    )
+    title_text = ax.text(0, width / 2.0 + 1.2, "",
+                         fontsize=13, ha="center", fontweight="bold")
+
+    if show_speed_mode == 0:
+        speed_mult, speed_unit = 1.0, "m/s"
+    elif show_speed_mode == 1:
+        speed_mult, speed_unit = 3.6, "km/h"
+    else:
+        raise ValueError("show_speed_mode harus 0 (m/s) atau 1 (km/h).")
 
     def update(i):
-        # Update garis jejak dari awal klip sampai frame ke-i
+        # Update pemain lain & bola
+        if show_other_players:
+            if oh_x is not None:
+                other_home_dots.set_data(oh_x[i], oh_y[i])
+            if oa_x is not None:
+                other_away_dots.set_data(oa_x[i], oa_y[i])
+            if has_ball and np.isfinite(bx[i]) and np.isfinite(by[i]):
+                ball_dot.set_data([bx[i]], [by[i]])
+            else:
+                ball_dot.set_data([], [])
+
+        # Update jejak & titik pemain target
         trail_line.set_data(px[: i + 1], py[: i + 1])
 
         if np.isfinite(px[i]) and np.isfinite(py[i]):
             player_dot.set_data([px[i]], [py[i]])
             if annotate:
-                label_text.set_position((px[i] + 0.8, py[i] + 0.8))
-                label_text.set_text(jersey_num)
+                if ps is not None and np.isfinite(ps[i]):
+                    speed_val = ps[i] * speed_mult
+                    label_text.set_text(
+                        f"{speed_val:.1f} {speed_unit}\n#{jersey_num}")
+                else:
+                    label_text.set_text(f"#{jersey_num}")
+                label_text.set_position((px[i], py[i] + 1.8))
+                label_text.set_visible(True)
+            else:
+                label_text.set_visible(False)
         else:
             player_dot.set_data([], [])
-            label_text.set_text("")
+            label_text.set_visible(False)
 
-        title_text.set_text(f"{player} | Frame {start_frame + i}")
-        return trail_line, player_dot, label_text, title_text
+        title_text.set_text(f"{player} | {format_timeframe(i)}")
 
     anim = FuncAnimation(fig, update, frames=len(
         sub_df), interval=1000 / fps, blit=False)
